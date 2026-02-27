@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Recurrence Galaxy (three.js)</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js"></script>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden; }
+    canvas { display: block; }
+
+    #hud {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial;
+      color: rgba(255,255,255,0.9);
+    }
+
+    #inset {
+      position: absolute;
+      left: 22px;
+      top: 22px;
+      width: 220px;
+      height: 220px;
+      border: 2px solid rgba(255,255,255,0.75);
+      background: rgba(0,0,0,0.25);
+    }
+
+    #formula {
+      position: absolute;
+      right: 18px;
+      bottom: 18px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.22);
+      color: rgba(255,255,255,0.9);
+      max-width: min(820px, 92vw);
+      text-shadow: 0 0 10px rgba(0,0,0,0.7);
+    }
+
+    #help {
+      position: absolute;
+      left: 22px;
+      bottom: 18px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.22);
+      font-size: 13px;
+      opacity: 0.95;
+    }
+
+    .katex { font-size: 1.05em; }
+  </style>
+</head>
+
+<body>
+  <div id="hud">
+    <canvas id="inset" width="220" height="220"></canvas>
+    <div id="formula"></div>
+    <div id="help">
+      Drag: orbit &bull; Wheel: zoom &bull; Keys: 1/2/3 presets &bull; Space: restart draw
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+    import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+    import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+
+    const PRESETS = [
+      {
+        key: "1",
+        name: "Spiral Galaxy (damped rotation)",
+        M: [
+          [ 0.90, 0.00,-0.35],
+          [ 0.00, 0.35, 0.00],
+          [ 0.35, 0.00, 0.90],
+        ],
+        diskSeeds: 4500,
+        beamSeeds: 650,
+        steps: 220,
+        rMin: 8,
+        rMax: 42,
+        ySpread: 1,
+        beamYMax: 80,
+        cameraPos: new THREE.Vector3(0, 26, 54),
+        autoRotateSpeed: 0.45,
+        bloom: { strength: 1.35, radius: 0.32, threshold: 0 },
+        lineOpacity: 0.105,
+        fogDensity: 0.032,
+      },
+      {
+        key: "2",
+        name: "Isotropic Expansion (starburst)",
+        M: [
+          [ 1.50, 0.00, 0.00],
+          [ 0.00, 1.50, 0.00],
+          [ 0.00, 0.00, 1.50],
+        ],
+        diskSeeds: 3500,
+        beamSeeds: 0,
+        steps: 140,
+        rMin: 0.6,
+        rMax: 10,
+        ySpread: 2,
+        beamYMax: 0,
+        cameraPos: new THREE.Vector3(0, 0, 40),
+        autoRotateSpeed: 0.1,
+        bloom: { strength: 1.5, radius: 0.38, threshold: 0 },
+        lineOpacity: 0.11,
+        fogDensity: 0.02,
+      },
+      {
+        key: "3",
+        name: "Anisotropic Contraction (flattening to plane)",
+        M: [
+          [ 0.70, 0.00, 0.00],
+          [ 0.00, 0.60, 0.00],
+          [ 0.00, 0.00, 0.80],
+        ],
+        diskSeeds: 5200,
+        beamSeeds: 0,
+        steps: 190,
+        rMin: 10,
+        rMax: 55,
+        ySpread: 7.5,
+        beamYMax: 0,
+        cameraPos: new THREE.Vector3(0, 18, 65),
+        autoRotateSpeed: 0.25,
+        bloom: { strength: 1.15, radius: 0.28, threshold: 0 },
+        lineOpacity: 0.09,
+        fogDensity: 0.038,
+      },
+    ];
+
+    let scene, camera, renderer, controls, composer, bloomPass;
+    let grid, plane, axesGroup, stars, coreSprite;
+    let trails, trailsGeom, totalVertices = 0, visibleVertices = 0;
+
+    let presetIndex = 0;
+    let preset = PRESETS[presetIndex];
+    let drawStartTime = performance.now();
+    let sampleTrajectory = [];
+    let currentRMaxForInset = preset.rMax;
+
+    init();
+    buildForPreset(preset);
+    animate();
+
+    function init() {
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x000000);
+
+      camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1200);
+      camera.position.copy(preset.cameraPos);
+      camera.lookAt(0, 0, 0);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.15;
+      document.body.appendChild(renderer.domElement);
+
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.06;
+      controls.autoRotate = true;
+      controls.autoRotateSpeed = preset.autoRotateSpeed;
+      controls.minDistance = 8;
+      controls.maxDistance = 220;
+
+      grid = new THREE.GridHelper(180, 90, 0x6a6a6a, 0x202020);
+      grid.material.transparent = true;
+      grid.material.opacity = 0.35;
+      grid.material.depthWrite = false;
+      scene.add(grid);
+
+      plane = new THREE.Mesh(
+        new THREE.PlaneGeometry(180, 180),
+        new THREE.MeshBasicMaterial({
+          color: 0x2a0035,
+          transparent: true,
+          opacity: 0.18,
+          depthWrite: false,
+          side: THREE.DoubleSide
+        })
+      );
+      plane.rotation.x = -Math.PI / 2;
+      plane.position.y = -0.01;
+      plane.renderOrder = -10;
+      scene.add(plane);
+
+      axesGroup = new THREE.Group();
+      axesGroup.add(makeAxisLine(new THREE.Vector3(-120, 0, 0), new THREE.Vector3(120, 0, 0), 0xff4aa2, 0.22));
+      axesGroup.add(makeAxisLine(new THREE.Vector3(0, 0, -120), new THREE.Vector3(0, 0, 120), 0x35ffbf, 0.20));
+      axesGroup.add(makeAxisLine(new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 120, 0), 0x44b8ff, 0.55));
+      scene.add(axesGroup);
+
+      stars = makeStarfield(260, 2600);
+      scene.add(stars);
+
+      coreSprite = makeCoreSprite();
+      scene.add(coreSprite);
+
+      composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(window.innerWidth, window.innerHeight),
+        preset.bloom.strength,
+        preset.bloom.radius,
+        preset.bloom.threshold
+      );
+      composer.addPass(bloomPass);
+
+      window.addEventListener("resize", onResize);
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === " ") {
+          drawStartTime = performance.now();
+          visibleVertices = 0;
+          if (trailsGeom) trailsGeom.setDrawRange(0, 0);
+        }
+        if (e.key === "1" || e.key === "2" || e.key === "3") {
+          const idx = PRESETS.findIndex(p => p.key === e.key);
+          if (idx !== -1) {
+            presetIndex = idx;
+            preset = PRESETS[presetIndex];
+            buildForPreset(preset);
+          }
+        }
+      });
+    }
+
+    function onResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      composer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function makeAxisLine(a, b, color, opacity) {
+      const geom = new THREE.BufferGeometry().setFromPoints([a, b]);
+      const mat = new THREE.LineBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const line = new THREE.Line(geom, mat);
+      line.frustumCulled = false;
+      return line;
+    }
+
+    function makeStarfield(radius, count) {
+      const positions = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        const u = Math.random();
+        const v = Math.random();
+        const theta = 2 * Math.PI * u;
+        const phi = Math.acos(2 * v - 1);
+        const r = radius * (0.55 + 0.45 * Math.random());
+        const sp = Math.sin(phi);
+        positions[i * 3 + 0] = r * sp * Math.cos(theta);
+        positions[i * 3 + 1] = r * Math.cos(phi);
+        positions[i * 3 + 2] = r * sp * Math.sin(theta);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      const m = new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: 0.65,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const pts = new THREE.Points(g, m);
+      pts.frustumCulled = false;
+      return pts;
+    }
+
+    function makeCoreSprite() {
+      const tex = makeRadialTexture();
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        color: 0xffffff,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.position.set(0, 0.03, 0);
+      sp.scale.set(18, 18, 1);
+      return sp;
+    }
+
+    function makeRadialTexture() {
+      const size = 256;
+      const c = document.createElement("canvas");
+      c.width = c.height = size;
+      const ctx = c.getContext("2d");
+      const grad = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+      grad.addColorStop(0, "rgba(255,255,255,1)");
+      grad.addColorStop(0.12, "rgba(170,240,255,0.95)");
+      grad.addColorStop(0.35, "rgba(140,100,255,0.35)");
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function buildForPreset(p) {
+      scene.fog = new THREE.FogExp2(0x000000, p.fogDensity);
+
+      camera.position.copy(p.cameraPos);
+      camera.lookAt(0, 0, 0);
+      controls.autoRotateSpeed = p.autoRotateSpeed;
+
+      bloomPass.strength = p.bloom.strength;
+      bloomPass.radius = p.bloom.radius;
+      bloomPass.threshold = p.bloom.threshold;
+
+      currentRMaxForInset = p.rMax;
+
+      if (trails) {
+        scene.remove(trails);
+        trails.geometry.dispose();
+        trails.material.dispose();
+        trails = null;
+        trailsGeom = null;
+      }
+
+      const built = generateRecurrenceLineSegments(p);
+      trailsGeom = built.geometry;
+      totalVertices = built.totalVertices;
+      visibleVertices = 0;
+      drawStartTime = performance.now();
+      sampleTrajectory = built.sampleTrajectory;
+
+      const mat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: p.lineOpacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+
+      trails = new THREE.LineSegments(trailsGeom, mat);
+      trails.frustumCulled = false;
+      scene.add(trails);
+
+      setFormulaHUD(p);
+      trailsGeom.setDrawRange(0, 0);
+    }
+
+    function generateRecurrenceLineSegments(p) {
+      const [[a,b,c],[d,e,f],[g,h,i]] = p.M;
+      const { diskSeeds, steps, rMin, rMax, ySpread } = p;
+      const beamSeeds = p.beamSeeds || 0;
+      const beamYMax = p.beamYMax || 0;
+
+      const totalVerts = (diskSeeds + beamSeeds) * steps * 2;
+      const positions = new Float32Array(totalVerts * 3);
+      const colors = new Float32Array(totalVerts * 3);
+      let ptr = 0;
+
+      const outer = [0.55, 0.2, 1];
+      const mid   = [0.25, 0.78, 1];
+      const inner = [1, 1, 1];
+
+      function colorAt(x, y, z) {
+        const dist = Math.hypot(x, z);
+        const t = Math.min(dist / rMax, 1);
+        const from = t < 0.22 ? inner : mid;
+        const to   = t < 0.22 ? mid : outer;
+        const u    = t < 0.22 ? t / 0.22 : (t - 0.22) / 0.78;
+        let R = from[0] + (to[0] - from[0]) * u;
+        let G = from[1] + (to[1] - from[1]) * u;
+        let B = from[2] + (to[2] - from[2]) * u;
+        const bright = Math.pow(1 - t, 1.6);
+        R = Math.min(1, R + 0.7 * bright);
+        G = Math.min(1, G + 0.7 * bright);
+        B = Math.min(1, B + 0.7 * bright);
+        if (beamYMax > 0) {
+          const jet = Math.min(1, Math.abs(y) / beamYMax);
+          R = R * (1 - 0.35 * jet) + 0.08 * jet;
+          G = G * (1 - 0.35 * jet) + 0.85 * jet;
+          B = B * (1 - 0.35 * jet) + jet;
+        }
+        return [R, G, B];
+      }
+
+      function writeVertex(x, y, z, R, G, B) {
+        positions[ptr * 3]     = x;
+        positions[ptr * 3 + 1] = y;
+        positions[ptr * 3 + 2] = z;
+        colors[ptr * 3]     = R;
+        colors[ptr * 3 + 1] = G;
+        colors[ptr * 3 + 2] = B;
+        ptr++;
+      }
+
+      function addTrajectory(seedX, seedY, seedZ) {
+        let x = seedX, y = seedY, z = seedZ;
+        for (let k = 0; k < steps; k++) {
+          const x2 = a*x + b*y + c*z;
+          const y2 = d*x + e*y + f*z;
+          const z2 = g*x + h*y + i*z;
+          const c1 = colorAt(x, y, z);
+          const c2 = colorAt(x2, y2, z2);
+          writeVertex(x,  y,  z,  c1[0], c1[1], c1[2]);
+          writeVertex(x2, y2, z2, c2[0], c2[1], c2[2]);
+          x = x2; y = y2; z = z2;
+        }
+      }
+
+      for (let s = 0; s < diskSeeds; s++) {
+        const ang = Math.random() * Math.PI * 2;
+        const rr = rMin + (rMax - rMin) * Math.pow(Math.random(), 0.65);
+        const x = rr * Math.cos(ang);
+        const z = rr * Math.sin(ang);
+        const y = (Math.random() * 2 - 1) * ySpread;
+        addTrajectory(x, y, z);
+      }
+
+      for (let s = 0; s < beamSeeds; s++) {
+        const y = beamYMax * Math.pow(Math.random(), 0.33);
+        const x = (Math.random() * 2 - 1) * 0.035;
+        const z = (Math.random() * 2 - 1) * 0.035;
+        addTrajectory(x, y, z);
+      }
+
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute("color",    new THREE.BufferAttribute(colors, 3));
+      geometry.setDrawRange(0, 0);
+
+      const sampleTrajectory = [];
+      let sx = (rMin + rMax) * 0.5, sy = 0, sz = 0;
+      sampleTrajectory.push({ x: sx, z: sz });
+      for (let k = 0; k < steps; k++) {
+        const nx = a*sx + b*sy + c*sz;
+        const ny = d*sx + e*sy + f*sz;
+        const nz = g*sx + h*sy + i*sz;
+        sx = nx; sy = ny; sz = nz;
+        sampleTrajectory.push({ x: sx, z: sz });
+      }
+
+      return { geometry, totalVertices: totalVerts, sampleTrajectory };
+    }
+
+    function setFormulaHUD(p) {
+      const el = document.getElementById("formula");
+      const M = p.M;
+      const fmt = (v) => {
+        const x = Math.round(v * 100) / 100;
+        const s = x.toFixed(2);
+        return s === "-0.00" ? "0.00" : s;
+      };
+      const latex =
+        `\\textbf{${p.name}}\\\\[-2pt]` +
+        `\\begin{pmatrix}x_{n+1}\\\\y_{n+1}\\\\z_{n+1}\\end{pmatrix}` +
+        `=\\begin{pmatrix}` +
+        `${fmt(M[0][0])}&${fmt(M[0][1])}&${fmt(M[0][2])}\\\\` +
+        `${fmt(M[1][0])}&${fmt(M[1][1])}&${fmt(M[1][2])}\\\\` +
+        `${fmt(M[2][0])}&${fmt(M[2][1])}&${fmt(M[2][2])}` +
+        `\\end{pmatrix}` +
+        `\\begin{pmatrix}x_n\\\\y_n\\\\z_n\\end{pmatrix}`;
+
+      if (window.katex) {
+        window.katex.render(latex, el, { throwOnError: false, displayMode: true });
+      } else {
+        el.innerHTML = `<div style="font-family:monospace;font-size:13px">${p.name}<br/>x,y,z(n+1) = M · x,y,z(n)</div>`;
+      }
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+
+      if (trailsGeom) {
+        const elapsed = (performance.now() - drawStartTime) * 0.001;
+        const vps = 240000;
+        visibleVertices = Math.min(totalVertices, Math.floor(elapsed * vps));
+        visibleVertices -= (visibleVertices % 2);
+        trailsGeom.setDrawRange(0, visibleVertices);
+      }
+
+      drawInset();
+      composer.render();
+    }
+
+    function drawInset() {
+      const c = document.getElementById("inset");
+      const ctx = c.getContext("2d");
+      const w = c.width, h = c.height;
+
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = "rgba(255,255,255,0.40)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(w/2, 0); ctx.lineTo(w/2, h);
+      ctx.moveTo(0, h/2); ctx.lineTo(w, h/2);
+      ctx.stroke();
+
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.arc(w/2, h/2, w * 0.35, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (!sampleTrajectory || sampleTrajectory.length < 3) return;
+
+      const maxIdx = sampleTrajectory.length - 1;
+      const approxSegmentsDrawn = Math.floor(visibleVertices / 2);
+      const idx = Math.min(maxIdx, Math.max(2, Math.floor(approxSegmentsDrawn / 2000)));
+
+      const scale = (w * 0.35) / currentRMaxForInset;
+
+      const points = [idx - 2, idx - 1, idx];
+      for (let j = 0; j < points.length; j++) {
+        const pt = sampleTrajectory[points[j]];
+        const x = w/2 + pt.x * scale;
+        const y = h/2 - pt.z * scale;
+        const isHead = (j === points.length - 1);
+        ctx.fillStyle = "rgba(255,255,255," + (isHead ? 0.95 : 0.70) + ")";
+        ctx.beginPath();
+        ctx.arc(x, y, isHead ? 6 : 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = "rgba(255,255,255,0.65)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, 1, w - 2, h - 2);
+    }
+  </script>
+</body>
+</html>
